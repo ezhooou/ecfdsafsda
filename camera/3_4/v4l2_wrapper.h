@@ -115,6 +115,8 @@ class V4L2Wrapper {
   // std::unique_ptr<V4L2Gralloc> gralloc_;
   // Whether or not the device supports the extended control query.
   bool extended_query_supported_;
+  // Whether this is a virtual camera reading from FIFO.
+  bool is_virtual_camera_;
   // The format this device is set up for.
   std::unique_ptr<StreamFormat> format_;
   // Lock protecting use of the buffer tracker.

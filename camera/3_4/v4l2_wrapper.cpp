@@ -22,12 +22,22 @@
 #include <algorithm>
 #include <fcntl.h>
 #include <limits>
+#include <unistd.h>
+#include <errno.h>
+#include <string.h>
 
 #include <android-base/unique_fd.h>
 #include <linux/videodev2.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include "arc/cached_frame.h"
+
+// Virtual camera configuration
+#define VIRTUAL_CAMERA_FIFO "/data/misc/camera/ff"
+#define VIRTUAL_CAMERA_WIDTH 1920
+#define VIRTUAL_CAMERA_HEIGHT 1080
+#define VIRTUAL_CAMERA_FPS 15
+#define VIRTUAL_CAMERA_FORMAT V4L2_PIX_FMT_NV12
 
 namespace v4l2_camera_hal {
 
@@ -55,7 +65,9 @@ V4L2Wrapper* V4L2Wrapper::NewV4L2Wrapper(const std::string device_path) {
 }
 
 V4L2Wrapper::V4L2Wrapper(const std::string device_path)
-    : device_path_(std::move(device_path)), connection_count_(0) {}
+    : device_path_(std::move(device_path)),
+      connection_count_(0),
+      is_virtual_camera_(device_path == VIRTUAL_CAMERA_FIFO) {}
 
 V4L2Wrapper::~V4L2Wrapper() {}
 
@@ -66,6 +78,33 @@ int V4L2Wrapper::Connect() {
   if (connected()) {
     HAL_LOGV("Camera device %s is already connected.", device_path_.c_str());
     ++connection_count_;
+    return 0;
+  }
+
+  if (is_virtual_camera_) {
+    // Virtual camera: open FIFO for reading
+    HAL_LOGV("Opening virtual camera FIFO: %s", device_path_.c_str());
+    int fd = TEMP_FAILURE_RETRY(open(device_path_.c_str(), O_RDONLY | O_NONBLOCK));
+    if (fd < 0) {
+      HAL_LOGE("Failed to open FIFO %s (%s)", device_path_.c_str(), strerror(errno));
+      return -ENODEV;
+    }
+    device_fd_.reset(fd);
+    ++connection_count_;
+
+    // Virtual camera doesn't support extended query
+    extended_query_supported_ = false;
+
+    // Set up fixed format for virtual camera
+    arc::SupportedFormat virtual_format;
+    virtual_format.fourcc = VIRTUAL_CAMERA_FORMAT;
+    virtual_format.width = VIRTUAL_CAMERA_WIDTH;
+    virtual_format.height = VIRTUAL_CAMERA_HEIGHT;
+    supported_formats_.push_back(virtual_format);
+    qualified_formats_.push_back(virtual_format);
+
+    HAL_LOGV("Virtual camera connected: %dx%d, format=0x%x",
+             VIRTUAL_CAMERA_WIDTH, VIRTUAL_CAMERA_HEIGHT, VIRTUAL_CAMERA_FORMAT);
     return 0;
   }
 
@@ -141,6 +180,12 @@ int V4L2Wrapper::StreamOn() {
     return -EINVAL;
   }
 
+  if (is_virtual_camera_) {
+    // Virtual camera doesn't need STREAMON ioctl
+    HAL_LOGV("Virtual camera stream turned on.");
+    return 0;
+  }
+
   int32_t type = format_->type();
   if (IoctlLocked(VIDIOC_STREAMON, &type) < 0) {
     HAL_LOGE("STREAMON fails (%d): %s", errno, strerror(errno));
@@ -155,6 +200,17 @@ int V4L2Wrapper::StreamOff() {
   if (!format_) {
     // Can't have turned on the stream without format being set,
     // so nothing to turn off here.
+    return 0;
+  }
+
+  if (is_virtual_camera_) {
+    // Virtual camera doesn't need STREAMOFF ioctl
+    std::lock_guard<std::mutex> lock(buffer_queue_lock_);
+    for (auto& buffer : buffers_) {
+      buffer.active = false;
+      buffer.request.reset();
+    }
+    HAL_LOGV("Virtual camera stream turned off.");
     return 0;
   }
 
@@ -556,6 +612,18 @@ int V4L2Wrapper::SetFormat(const StreamFormat& desired_format,
 }
 
 int V4L2Wrapper::RequestBuffers(uint32_t num_requested) {
+  if (is_virtual_camera_) {
+    // Virtual camera: just allocate the requested number of buffers
+    if (num_requested > 0) {
+      // Use a reasonable default buffer count for virtual camera
+      buffers_.resize(num_requested > 0 ? num_requested : 4);
+    } else {
+      buffers_.resize(0);
+    }
+    HAL_LOGV("Virtual camera: allocated %zu buffers", buffers_.size());
+    return 0;
+  }
+
   v4l2_requestbuffers req_buffers;
   memset(&req_buffers, 0, sizeof(req_buffers));
   req_buffers.type = format_->type();
@@ -603,6 +671,24 @@ int V4L2Wrapper::EnqueueRequest(
     // for each stream, and should never overflow the device.
     HAL_LOGE("Cannot enqueue buffer: stream is already full.");
     return -ENODEV;
+  }
+
+  if (is_virtual_camera_) {
+    // Virtual camera: just store the request for later dequeue
+    std::lock_guard<std::mutex> guard(buffer_queue_lock_);
+    RequestContext* request_context = &buffers_[index];
+
+    // Calculate buffer size for NV12 format
+    uint32_t frame_size = format_->width() * format_->height() * 3 / 2;
+    request_context->camera_buffer->SetDataSize(frame_size);
+    request_context->camera_buffer->Reset();
+    request_context->camera_buffer->SetFourcc(format_->v4l2_pixel_format());
+    request_context->camera_buffer->SetWidth(format_->width());
+    request_context->camera_buffer->SetHeight(format_->height());
+    request_context->request = request;
+    request_context->active = true;
+
+    return 0;
   }
 
   // Set up a v4l2 buffer struct.
@@ -656,6 +742,96 @@ int V4L2Wrapper::DequeueRequest(std::shared_ptr<CaptureRequest>* request) {
         "Format not set, so stream can't be on, "
         "so no buffers available for dequeueing");
     return -EAGAIN;
+  }
+
+  if (is_virtual_camera_) {
+    // Virtual camera: read from FIFO
+    int buffer_index = -1;
+    RequestContext* request_context = nullptr;
+
+    // Find an active buffer
+    {
+      std::lock_guard<std::mutex> guard(buffer_queue_lock_);
+      for (size_t i = 0; i < buffers_.size(); ++i) {
+        if (buffers_[i].active) {
+          buffer_index = i;
+          request_context = &buffers_[i];
+          break;
+        }
+      }
+    }
+
+    if (buffer_index < 0) {
+      return -EAGAIN;
+    }
+
+    // Read frame data from FIFO
+    uint32_t frame_size = format_->width() * format_->height() * 3 / 2;
+    void* data = request_context->camera_buffer->GetData();
+    ssize_t bytes_read = 0;
+    ssize_t total_read = 0;
+
+    // Read the complete frame
+    while (total_read < frame_size) {
+      bytes_read = read(device_fd_.get(),
+                       static_cast<uint8_t*>(data) + total_read,
+                       frame_size - total_read);
+      if (bytes_read < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          // No data available right now
+          return -EAGAIN;
+        }
+        HAL_LOGE("Failed to read from FIFO: %s", strerror(errno));
+        return -ENODEV;
+      } else if (bytes_read == 0) {
+        // EOF - writer might have closed, retry
+        HAL_LOGV("FIFO EOF, no data available");
+        return -EAGAIN;
+      }
+      total_read += bytes_read;
+    }
+
+    // Process the frame
+    std::lock_guard<std::mutex> guard(buffer_queue_lock_);
+    const camera3_stream_buffer_t* stream_buffer =
+        &request_context->request->output_buffers[0];
+    uint32_t fourcc =
+        StreamFormat::HalToV4L2PixelFormat(stream_buffer->stream->format);
+
+    if (request) {
+      *request = request_context->request;
+    }
+
+    arc::GrallocFrameBuffer output_frame(
+        *stream_buffer->buffer, stream_buffer->stream->width,
+        stream_buffer->stream->height, fourcc, frame_size,
+        stream_buffer->stream->usage);
+    int res = output_frame.Map();
+    if (res) {
+      HAL_LOGE("Failed to map output frame.");
+      request_context->request.reset();
+      request_context->active = false;
+      return -EINVAL;
+    }
+
+    if (request_context->camera_buffer->GetFourcc() == fourcc &&
+        request_context->camera_buffer->GetWidth() ==
+            stream_buffer->stream->width &&
+        request_context->camera_buffer->GetHeight() ==
+            stream_buffer->stream->height) {
+      // Direct copy
+      memcpy(output_frame.GetData(), request_context->camera_buffer->GetData(),
+             request_context->camera_buffer->GetDataSize());
+    } else {
+      // Format conversion
+      arc::CachedFrame cached_frame;
+      cached_frame.SetSource(request_context->camera_buffer.get(), 0);
+      cached_frame.Convert(request_context->request->settings, &output_frame);
+    }
+
+    request_context->request.reset();
+    request_context->active = false;
+    return 0;
   }
 
   v4l2_buffer buffer;

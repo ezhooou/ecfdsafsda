@@ -53,6 +53,26 @@ static V4L2CameraHAL gCameraHAL;
 
 V4L2CameraHAL::V4L2CameraHAL() : mCameras(), mCallbacks(NULL) {
   HAL_LOG_ENTER();
+
+  int id = 0;
+
+  // First, try to add virtual camera from FIFO
+  const char* virtual_camera_path = "/data/misc/camera/ff";
+  struct stat st;
+  if (stat(virtual_camera_path, &st) == 0) {
+    HAL_LOGV("Found virtual camera FIFO at %s", virtual_camera_path);
+    std::unique_ptr<V4L2Camera> virtual_cam(
+        V4L2Camera::NewV4L2Camera(id++, virtual_camera_path));
+    if (virtual_cam) {
+      mCameras.push_back(std::move(virtual_cam));
+      HAL_LOGV("Virtual camera initialized successfully");
+    } else {
+      HAL_LOGE("Failed to initialize virtual camera at %s", virtual_camera_path);
+    }
+  } else {
+    HAL_LOGV("Virtual camera FIFO not found at %s, skipping", virtual_camera_path);
+  }
+
   // Adds all available V4L2 devices.
   // List /dev nodes.
   DIR* dir = opendir("/dev");
@@ -79,7 +99,6 @@ V4L2CameraHAL::V4L2CameraHAL() : mCameras(), mCallbacks(NULL) {
   std::string bus;
   v4l2_capability cap;
   int fd;
-  int id = 0;
   for (const auto& node : nodes) {
     // Open the node.
     fd = TEMP_FAILURE_RETRY(open(node.c_str(), O_RDWR));
